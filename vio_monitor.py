@@ -68,6 +68,21 @@ def check_list(tel, jump_until, now):
             out.append(("Link FC (MAVLink)", OK, "terhubung" + (", ARMED" if armed else ""), ""))
         else:
             out.append(("Link FC (MAVLink)", WARN, "tidak ada", "tidak ada link FC: x/y tanpa skala tinggi"))
+    m = tel.get("mount")
+    if m:  # camera IMU vs the FC's own IMU: is the frame sent to the FC right?
+        st, cal = m.get("status"), m.get("calibrated") == 1
+        ang = m.get("angle", -999)
+        val = (f"beda {ang:.1f}°" if ang > -900 else "") + (" (terkalibrasi)" if cal else "")
+        if st == "ok":
+            out.append(("Frame kamera vs FC", OK, val or "OK", ""))
+        elif st == "warn":
+            out.append(("Frame kamera vs FC", WARN, val, m.get("why", "")))
+        elif st == "fail":
+            out.append(("Frame kamera vs FC", BAD, val or "SALAH", m.get("why", "frame salah")))
+        elif cal:
+            out.append(("Frame kamera vs FC", OK, "terkalibrasi, cek live menunggu gerakan", ""))
+        else:
+            out.append(("Frame kamera vs FC", WARN, "belum dicek", m.get("why", "putar drone untuk cek frame")))
 
     if "gt_err_xy" in tel:  # simulation (run_sim_live): the real error against Gazebo's truth
         e = tel["gt_err_xy"]
@@ -465,7 +480,11 @@ class Monitor(QtWidgets.QMainWindow):
         worst = max([c[1] for c in checks], default=OK)
         status = tel.get("status")
 
-        if status == "init":
+        mount = tel.get("mount") or {}
+        if mount.get("status") == "fail":  # wins over everything: the FC must not get this frame
+            self.all_ok_since = None
+            self.set_banner(BAD, "FRAME KAMERA vs FC SALAH - odometri ditolak (quality -1)\n" + mount.get("why", ""))
+        elif status == "init":
             self.all_ok_since = None
             self.set_banner(WARN, "INISIALISASI - diamkan drone ±3 detik")
         elif worst == BAD:
