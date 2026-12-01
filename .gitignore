@@ -1,0 +1,5 @@
+relay_host.txt
+__pycache__/
+.venv/
+dist/
+*.bak-*

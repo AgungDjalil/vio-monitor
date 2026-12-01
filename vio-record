@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# vio-record - record the RealSense stream on the drones for offline VIO tuning.
+#
+# The recording runs ON THE DRONE (Pi), inside the vio.service that is already running
+# there, so it keeps going if WiFi drops during the flight.  This laptop only switches it
+# on/off and copies the result back afterwards.
+#
+#   vio-record start  [-d 1|2|all]   start a new recording (VIO restarts: keep drone still ~3 s)
+#   vio-record status [-d 1|2|all]   is it recording? frames, duration, size, free disk
+#   vio-record stop   [-d 1|2|all]   finish the recording (VIO keeps running, not recording)
+#   vio-record list   [-d 1|2]       recordings stored on the drone
+#   vio-record pull   [-d 1|2] [RUN] copy a recording to ~/vio_datasets/droneN/RUN (default: newest)
+#
+# What a recording contains (rs_output/<RUN>/ on the drone):
+#   dataset/img/*.png, left_images.txt, right_images.txt, imu.txt   raw IR + IMU, replayable
+#                                                                     with run_uzhfpv
+#   dataset/time_sync.txt   camera clock <-> drone wall clock, per frame
+#   telemetry.jsonl         10 Hz VIO status of the live run (features, exposure, ...)
+#   traj_estimate.txt       what the live VIO estimated during the recording
+# About 3.2 MB/s in mono (USB 2), roughly 2x that in stereo (USB 3).
+#
+# Default drone: 2.  Drones: 1 = 192.168.0.11, 2 = 192.168.0.12 (user truf, SSH key).
+set -euo pipefail
+
+declare -A HOSTS=([1]=192.168.0.11 [2]=192.168.0.12)
+USER_NAME=truf
+DEST_ROOT="${VIO_DATASETS:-$HOME/vio_datasets}"
+
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+CMD="${1:-}"; [ -n "$CMD" ] || usage 1; shift
+DRONES=(2); RUN=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -d|--drone) shift; if [ "${1:-}" = all ]; then DRONES=(1 2); else DRONES=("${1:?drone number}"); fi ;;
+        -h|--help) usage 0 ;;
+        *) RUN="$1" ;;
+    esac
+    shift
+done
+for d in "${DRONES[@]}"; do [ -n "${HOSTS[$d]:-}" ] || { echo "unknown drone '$d' (use 1, 2 or all)"; exit 1; }; done
+
+rsh() { # rsh DRONE 'command'   (drops the harmless locale warning the Pis print)
+    ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$USER_NAME@${HOSTS[$1]}" "$2" 2> >(grep -v setlocale >&2)
+}
+
+# Prints one summary line per run directory given on stdin (runs on the drone).
+SUMMARY='
+summ() {
+  d="$1"; n=0; dur=0
+  if [ -f "$d/dataset/left_images.txt" ]; then
+    n=$(grep -vc "^#" "$d/dataset/left_images.txt" || true)
+    dur=$(grep -v "^#" "$d/dataset/left_images.txt" | awk "NR==1{a=\$2} {b=\$2} END{if (NR) printf \"%.0f\", b-a; else print 0}")
+  fi
+  size=$(du -sh "$d" 2>/dev/null | cut -f1)
+  printf "%-17s %6s frames %5ss %6s\n" "$(basename "$d")" "$n" "$dur" "$size"
+}'
+
+status_one() {
+    local d=$1
+    echo "== drone $d (${HOSTS[$d]})"
+    rsh "$d" "$SUMMARY"'
+      # the camera is held by vio.service, so ask its log instead of opening the device
+      cam=$(journalctl -u vio -b --no-pager -o cat | grep -E "^camera .* on USB|no RealSense found" | tail -1)
+      echo "service   : $(systemctl is-active vio)"
+      echo "camera    : ${cam:-unknown}"
+      if [ -f ~/VIO/.record ]; then echo "recording : ON"; else echo "recording : off"; fi
+      cur=$(ls -1dt ~/VIO/rs_output/*/ 2>/dev/null | head -1)
+      if [ -n "$cur" ] && [ -d "$cur/dataset" ]; then echo -n "current   : "; summ "${cur%/}"; fi
+      echo "free disk : $(df -h ~ | awk "NR==2{print \$4}")"'
+}
+
+case "$CMD" in
+start)
+    for d in "${DRONES[@]}"; do
+        echo "== drone $d (${HOSTS[$d]}): starting recording"
+        rsh "$d" 'set -e; touch ~/VIO/.record; sudo -n systemctl restart vio; sleep 10
+          cur=$(ls -1dt ~/VIO/rs_output/*/ | head -1)
+          if [ -d "$cur/dataset" ]; then
+            echo "recording into $cur  ($(ls "$cur/dataset/img" | wc -l) images so far)"
+          else
+            echo "WARNING: no dataset folder yet -- camera missing? last log lines:"
+            journalctl -u vio -n 8 --no-pager -o cat
+          fi'
+    done
+    echo "keep the drone still ~3 s (VIO init), then fly. Stop with: vio-record stop -d ${DRONES[*]}"
+    ;;
+stop)
+    for d in "${DRONES[@]}"; do
+        echo "== drone $d (${HOSTS[$d]}): stopping recording"
+        rsh "$d" "$SUMMARY"'
+          cur=$(ls -1dt ~/VIO/rs_output/*/ | head -1)
+          rm -f ~/VIO/.record; sudo -n systemctl restart vio
+          if [ -d "$cur/dataset" ]; then echo -n "recorded  : "; summ "${cur%/}"
+            journalctl -u vio -n 60 --no-pager -o cat | grep -E "recorded pairs|stereo dropped" | tail -2
+          else echo "the newest run had no recording"; fi'
+    done
+    echo "copy it to this laptop with: vio-record pull -d <drone>"
+    echo "for GPS ground truth also download the flight log (.bin) from the FC (Mission Planner / QGC)."
+    ;;
+status)
+    for d in "${DRONES[@]}"; do status_one "$d"; done
+    ;;
+list)
+    for d in "${DRONES[@]}"; do
+        echo "== drone $d (${HOSTS[$d]}): recordings"
+        rsh "$d" "$SUMMARY"'
+          found=0
+          for r in $(ls -1dt ~/VIO/rs_output/*/ 2>/dev/null); do
+            [ -d "$r/dataset" ] && { summ "${r%/}"; found=1; }
+          done
+          [ $found = 1 ] || echo "(none)"'
+    done
+    ;;
+pull)
+    [ ${#DRONES[@]} -eq 1 ] || { echo "pull one drone at a time (-d 1 or -d 2)"; exit 1; }
+    d=${DRONES[0]}
+    if [ -z "$RUN" ]; then
+        RUN=$(rsh "$d" 'for r in $(ls -1dt ~/VIO/rs_output/*/ 2>/dev/null); do [ -d "$r/dataset" ] && { basename "$r"; break; }; done')
+        [ -n "$RUN" ] || { echo "no recordings on drone $d"; exit 1; }
+    fi
+    if rsh "$d" "[ -f ~/VIO/.record ] && [ \"\$(basename \$(ls -1dt ~/VIO/rs_output/*/ | head -1))\" = '$RUN' ]"; then
+        echo "note: $RUN is still being recorded; you get what exists so far (run pull again after stop)."
+    fi
+    dest="$DEST_ROOT/drone$d/$RUN"
+    mkdir -p "$dest"
+    echo "copying drone $d:$RUN -> $dest"
+    rsync -a --partial --info=progress2 -e "ssh -o BatchMode=yes" \
+        "$USER_NAME@${HOSTS[$d]}:VIO/rs_output/$RUN/" "$dest/" 2> >(grep -v setlocale >&2)
+    n=$(grep -vc '^#' "$dest/dataset/left_images.txt" 2>/dev/null || echo 0)
+    echo "done: $dest ($n frames, $(du -sh "$dest" | cut -f1))"
+    ;;
+*) usage 1 ;;
+esac
