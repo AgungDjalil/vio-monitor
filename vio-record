@@ -96,7 +96,7 @@ stop)
           else echo "the newest run had no recording"; fi'
     done
     echo "copy it to this laptop with: vio-record pull -d <drone>"
-    echo "for GPS ground truth also download the flight log (.bin) from the FC (Mission Planner / QGC)."
+    echo "GPS ground truth is recorded too (dataset/fc_gps.txt): after pull, ~/Projects/vio_tune/tools/eval_gps.py RUN_DIR"
     ;;
 status)
     for d in "${DRONES[@]}"; do status_one "$d"; done

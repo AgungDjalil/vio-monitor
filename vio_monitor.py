@@ -198,6 +198,10 @@ class Monitor(QtWidgets.QMainWindow):
         self.all_ok_since = None
         self.hist = deque()  # (wall_local, x, y, z, p_std, n_tracks)
         self.gt_hist = deque()  # (wall_local, x, y) simulation ground truth in the VIO frame
+        # Drone: what the FC gets (odometry frame L: NED, or FRD at the start heading when the FC
+        # has no heading yet).
+        self.nav = deque()   # (wall_local, xL, yL, zL, yawL_deg)
+        self.nav_frame = None
         self.t0 = time.time()
 
         # ---------------------------------------------------------------- network
@@ -286,11 +290,12 @@ class Monitor(QtWidgets.QMainWindow):
         mid.addLayout(right, 2)
         root.addLayout(mid, 3)
 
-        self.fig = Figure(figsize=(12, 3.2), tight_layout=True)
+        self.fig = Figure(figsize=(15, 3.2), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.fig)
-        self.ax_xy = self.fig.add_subplot(1, 3, 1)
-        self.ax_z = self.fig.add_subplot(1, 3, 2)
-        self.ax_q = self.fig.add_subplot(1, 3, 3)
+        self.ax_xy = self.fig.add_subplot(1, 4, 1)
+        self.ax_z = self.fig.add_subplot(1, 4, 2)
+        self.ax_h = self.fig.add_subplot(1, 4, 3)
+        self.ax_q = self.fig.add_subplot(1, 4, 4)
         self.ax_q2 = self.ax_q.twinx()
         root.addWidget(self.canvas, 2)
 
@@ -389,6 +394,13 @@ class Monitor(QtWidgets.QMainWindow):
             self.hist.append((now - self.t0, *tel["p"], max(tel["p_std"]), tel.get("n_feat", 0)))
             while self.hist and self.hist[-1][0] - self.hist[0][0] > self.args.history:
                 self.hist.popleft()
+        if "pL" in tel:
+            if tel.get("odom_frame") != self.nav_frame:  # (re-)aligned: start the plots again
+                self.nav.clear()
+                self.nav_frame = tel.get("odom_frame")
+            self.nav.append((now - self.t0, *tel["pL"], tel.get("yawL", float("nan"))))
+            while self.nav and self.nav[-1][0] - self.nav[0][0] > self.args.history:
+                self.nav.popleft()
         if "gt_xy" in tel:  # simulation: ground truth drawn in the VIO's own frame
             self.gt_hist.append((now - self.t0, *tel["gt_xy"]))
             while self.gt_hist and self.gt_hist[-1][0] - self.gt_hist[0][0] > self.args.history:
@@ -426,6 +438,8 @@ class Monitor(QtWidgets.QMainWindow):
     def clear_history(self):
         self.hist.clear()
         self.gt_hist.clear()
+        self.nav.clear()
+        self.nav_frame = None
         self.all_ok_since = None
         self.jump_until = 0.0
 
@@ -483,6 +497,12 @@ class Monitor(QtWidgets.QMainWindow):
                 f"<b>bias gyro</b> {np.linalg.norm(tel['bg']):.4f} rad/s   <b>accel</b> {np.linalg.norm(tel['ba']):.3f} m/s²",
                 f"<b>dt cam-imu</b> {tel.get('dt_cam_imu_ms', 0):+.2f} ms",
             ]
+        if "pL" in tel:
+            pl = tel["pL"]
+            fr = {"ned": "NED (utara/timur, heading FC)", "heading": "FRD hidung saat start (FC belum punya heading)"}.get(
+                tel.get("odom_frame"), tel.get("odom_frame"))
+            lines += [f"<b>ke FC</b>    {fr}",
+                      f"<b>posisi FC</b> x {pl[0]:+8.2f}  y {pl[1]:+8.2f} m   heading {tel.get('yawL', float('nan')):+6.1f}°"]
         if "fc_link" in tel:
             h = tel.get("height")
             hsrc = "rangefinder" if tel.get("height_rng") else "FC (baro)"
@@ -512,15 +532,24 @@ class Monitor(QtWidgets.QMainWindow):
         if self._plot_tick % 5 == 0:  # 1 Hz
             self.draw_plots()
 
+    @staticmethod
+    def _decimate(a, n=1500):
+        return np.vstack([a[:: int(np.ceil(len(a) / n))], a[-1:]]) if len(a) > n else a
+
     def draw_plots(self):
+        if len(self.nav) > 1:
+            self.draw_plots_drone()
+            return
         if not self.hist:
             return
         h = np.array(self.hist)
         if len(h) > 1500:  # decimate long histories for drawing
             h = np.vstack([h[:: int(np.ceil(len(h) / 1500))], h[-1:]])
         t, x, y, z, ps, nt = h.T
-        for ax in (self.ax_xy, self.ax_z, self.ax_q, self.ax_q2):
+        for ax in (self.ax_xy, self.ax_z, self.ax_h, self.ax_q, self.ax_q2):
             ax.clear()
+        self.ax_h.set_title("Heading [°]")
+        self.ax_h.text(0.5, 0.5, "hanya di drone\n(frame odometri)", ha="center", va="center", transform=self.ax_h.transAxes)
         if self.gt_hist:
             g = np.array(self.gt_hist)
             if len(g) > 1500:
@@ -558,6 +587,58 @@ class Monitor(QtWidgets.QMainWindow):
         self.ax_q.grid(alpha=0.3)
         self.canvas.draw_idle()
 
+    def draw_plots_drone(self):
+        """Drone: position and heading in the frame the FC gets (odometry frame L)."""
+        nv = self._decimate(np.array(self.nav))
+        t, xL, yL, zL, yawL = nv.T
+        for ax in (self.ax_xy, self.ax_z, self.ax_h, self.ax_q, self.ax_q2):
+            ax.clear()
+        t_end = t[-1]
+        ned = self.nav_frame == "ned"
+        # --- top view: horizontal = y (east / right), vertical = x (north / nose at start)
+        self.ax_xy.plot(yL, xL, "-", color="#2a6fdb", lw=1.5)
+        self.ax_xy.plot(yL[-1], xL[-1], "o", color="#d1342f")
+        self.ax_xy.plot(0, 0, "k+", ms=10)
+        self.ax_xy.set_title("Trajektori atas (dikirim ke FC) [m]", fontsize=10)
+        self.ax_xy.set_xlabel("timur [m]" if ned else "kanan [m]")
+        self.ax_xy.set_ylabel("utara [m]" if ned else "maju (hidung saat start) [m]")
+        self.ax_xy.set_aspect("equal", adjustable="datalim")
+        span = max(np.ptp(xL), np.ptp(yL), 0.5)
+        cx, cy = (yL.max() + yL.min()) / 2, (xL.max() + xL.min()) / 2
+        self.ax_xy.set_xlim(cx - span * 0.6, cx + span * 0.6)
+        self.ax_xy.set_ylim(cy - span * 0.6, cy + span * 0.6)
+        self.ax_xy.grid(alpha=0.3)
+        # --- height (up)
+        up = -zL
+        self.ax_z.plot(t - t_end, up, color="#1b9e4b")
+        zc, zs = (up.max() + up.min()) / 2, max(np.ptp(up), 0.2)
+        self.ax_z.set_ylim(zc - zs * 0.6, zc + zs * 0.6)
+        self.ax_z.set_title("Ketinggian [m]")
+        self.ax_z.set_xlabel("detik")
+        self.ax_z.grid(alpha=0.3)
+        # --- heading of the nose, wrapped to +-180 (line broken at the wrap)
+        tt = t - t_end
+        jump = np.where(np.r_[False, np.abs(np.diff(yawL)) > 180.0])[0]
+        self.ax_h.plot(np.insert(tt, jump, np.nan), np.insert(yawL, jump, np.nan), "-", color="#2a6fdb", lw=1.2)
+        self.ax_h.set_ylim(-185, 185)
+        self.ax_h.set_yticks([-180, -90, 0, 90, 180])
+        self.ax_h.set_title("Heading [°] (0 = " + ("utara)" if ned else "hidung saat start)"))
+        self.ax_h.set_xlabel("detik")
+        self.ax_h.grid(alpha=0.3)
+        # --- quality, as before
+        if self.hist:
+            h = self._decimate(np.array(self.hist))
+            th, ps, nt = h[:, 0] - h[-1, 0], h[:, 4], h[:, 5]
+            self.ax_q.plot(th, ps * 100, color="#d1342f")
+            self.ax_q.set_ylabel("σ posisi [cm]", color="#d1342f")
+            self.ax_q.set_ylim(0, max(ps.max() * 100 * 1.3, 1.0))
+            self.ax_q2.plot(th, nt, color="#7a4fd1", alpha=0.7)
+            self.ax_q2.set_ylabel("fitur di gambar", color="#7a4fd1")
+            self.ax_q2.set_ylim(0, max(nt.max() * 1.2, 10))
+        self.ax_q.set_title("Kualitas")
+        self.ax_q.set_xlabel("detik")
+        self.ax_q.grid(alpha=0.3)
+        self.canvas.draw_idle()
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
